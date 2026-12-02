@@ -1746,3 +1746,123 @@ async fn go_proxy_group_and_sumdb() {
         .unwrap();
     assert!(r["url"].as_str().unwrap().ends_with("/golang.org/x/text/@v/list"), "{r}");
 }
+
+#[tokio::test]
+async fn cargo_root_sparse_index_and_group_errors() {
+    let s = Server::start().await;
+    s.create_repo(json!({"name": "crates-hosted", "format": "cargo", "kind": "hosted"})).await;
+    let token = s.token().await;
+
+    let publish = |name: &str, vers: &str, payload: &[u8]| {
+        let meta = serde_json::to_vec(&json!({
+            "name": name, "vers": vers, "deps": [], "features": {}, "links": null
+        }))
+        .unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        body.extend_from_slice(&meta);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+        s.client
+            .put(s.url("/repository/crates-hosted/api/v1/crates/new"))
+            .header("authorization", &token)
+            .body(body)
+            .send()
+    };
+    assert_eq!(publish("aes", "0.8.4", b"aes-crate").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(publish("demo", "0.1.0", b"demo-crate").await.unwrap().status(), StatusCode::OK);
+
+    // Sparse index works at both `/repository/<repo>/` (Nexus layout) and `/repository/<repo>/index/`,
+    // and tolerates duplicate slashes.
+    for path in [
+        "/repository/crates-hosted/config.json",
+        "/repository/crates-hosted/index/config.json",
+        "/repository/crates-hosted/index//config.json",
+    ] {
+        let cfg: Value = s.client.get(s.url(path)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["dl"], s.url("/repository/crates-hosted/api/v1/crates"), "{path}");
+        assert_eq!(cfg["api"], s.url("/repository/crates-hosted"), "{path}");
+    }
+    for (path, expected_vers) in [
+        ("/repository/crates-hosted/3/a/aes", "0.8.4"),
+        ("/repository/crates-hosted/index/3/a/aes", "0.8.4"),
+        ("/repository/crates-hosted/index//3/a/aes", "0.8.4"),
+        ("/repository/crates-hosted/de/mo/demo", "0.1.0"),
+        ("/repository/crates-hosted/index/de/mo/demo", "0.1.0"),
+    ] {
+        let r = s.client.get(s.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        let entry: Value = serde_json::from_str(r.text().await.unwrap().trim()).unwrap();
+        assert_eq!(entry["vers"], expected_vers, "{path}");
+    }
+    // Non-index paths at the root stay 404.
+    for bad in ["/repository/crates-hosted/foo/bar", "/repository/crates-hosted/aa/bb/demo"] {
+        assert_eq!(s.client.get(s.url(bad)).send().await.unwrap().status(), StatusCode::NOT_FOUND, "{bad}");
+    }
+
+    // Group with a broken proxy member: hosted crates still resolve, missing crates report 502 instead of 404.
+    s.create_repo(json!({
+        "name": "crates-down", "format": "cargo", "kind": "proxy",
+        "config": {"proxy": {"remote_url": "http://127.0.0.1:1/"}}
+    }))
+    .await;
+    s.create_repo(json!({
+        "name": "crates-group-down", "format": "cargo", "kind": "group",
+        "config": {"group": {"members": ["crates-hosted", "crates-down"]}}
+    }))
+    .await;
+    assert_eq!(
+        s.client.get(s.url("/repository/crates-group-down/3/a/aes")).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.client.get(s.url("/repository/crates-group-down/mi/ss/missing")).send().await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
+
+    // Proxy pointing at another Cargo repo root (with optional `sparse+` stripped) proxies both index and download,
+    // and cleanly returns 404 for genuinely missing crates.
+    s.create_repo(json!({
+        "name": "crates-proxy", "format": "cargo", "kind": "proxy",
+        "config": {"proxy": {"remote_url": format!("sparse+{}", s.url("/repository/crates-hosted/"))}}
+    }))
+    .await;
+    s.create_repo(json!({
+        "name": "crates-group-ok", "format": "cargo", "kind": "group",
+        "config": {"group": {"members": ["crates-proxy"]}}
+    }))
+    .await;
+    let proxied = s.client.get(s.url("/repository/crates-group-ok/3/a/aes")).send().await.unwrap();
+    assert_eq!(proxied.status(), StatusCode::OK);
+    let dl = s.client.get(s.url("/repository/crates-group-ok/api/v1/crates/aes/0.8.4/download")).send().await.unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), b"aes-crate");
+    assert_eq!(
+        s.client.get(s.url("/repository/crates-group-ok/mi/ss/missing")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Cargo remote-test flags 404 on config.json as an invalid sparse index and accepts sparse+ URLs.
+    let bad_test: Value = s
+        .admin(reqwest::Method::POST, "/api/v1/remote-test")
+        .json(&json!({"format": "cargo", "proxy": {"remote_url": s.url("/repository/nonexistent/")}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_test["ok"], false, "{bad_test}");
+    assert_eq!(bad_test["status"], 404, "{bad_test}");
+
+    let ok_test: Value = s
+        .admin(reqwest::Method::POST, "/api/v1/remote-test")
+        .json(&json!({"format": "cargo", "proxy": {"remote_url": format!("sparse+{}", s.url("/repository/crates-hosted/"))}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_test["ok"], true, "{ok_test}");
+}

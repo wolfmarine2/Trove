@@ -168,9 +168,11 @@ cargo yank --registry trove --version 0.1.0
 
 In `Cargo.toml`: `publish = ["trove"]` and
 `my-crate = { version = "0.1", registry = "trove" }`.
-Proxy repositories should point at `https://index.crates.io/`. When anonymous
-read is off, `config.json` advertises `auth-required` and Cargo sends the
-token on every request.
+Proxy repositories should point at `https://index.crates.io/`. The sparse index
+is served at both `/repository/<repo>/index/` and `/repository/<repo>/` (so
+Nexus-style `sparse+https://…/repository/<repo>/` URLs work unchanged). When
+anonymous read is off, `config.json` advertises `auth-required` and Cargo sends
+the token on every request.
 
 ## Docker / OCI (pull-through cache)
 
