@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-02
+
+### Fixed
+- Cargo sparse index is now served at both `/repository/<repo>/` (matching Nexus
+  and `index.crates.io` URLs) and `/repository/<repo>/index/`, and collapses
+  duplicate path slashes. Previously, clients configured without `/index/`
+  received 404 for `config.json`, which Cargo reported as
+  `no matching package named ... found`.
+- Cargo group index lookups now return HTTP 502 instead of 404 when no member
+  has the crate and a proxy member failed to reach its upstream.
+- Cargo proxy remote URLs strip an accidental `sparse+` prefix, and "Test
+  connection" flags HTTP 404 on `config.json` as an invalid sparse index URL.
+
 ## [0.4.1] - 2026-11-15
 
 ### Added
@@ -124,6 +137,7 @@ All notable changes to this project are documented here. The format follows
 - Prometheus metrics, health and readiness endpoints, JSON logging.
 - Dockerfile (amd64/arm64), docker-compose, Kustomize base and HA overlay.
 
-[Unreleased]: https://github.com/wolfmarine2/Trove/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/wolfmarine2/Trove/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/wolfmarine2/Trove/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/wolfmarine2/Trove/compare/v0.3.0...v0.4.1
 [0.3.0]: https://github.com/wolfmarine2/Trove/releases/tag/v0.3.0
