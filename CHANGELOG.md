@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-03
+
+### Added
+- YUM proxy client setup snippets now detect distribution mirror-root remote
+  URLs (Rocky Linux, AlmaLinux, CentOS Stream, EPEL, openEuler) and generate
+  ready-to-use multi-repository `.repo` files with `$releasever`/`$basearch`
+  sub-paths (plus an in-place `sed` switch for Rocky Linux).
+- YUM repository form and setup hints explain mirror-root vs single-repository
+  remote URLs.
+
+### Fixed
+- "Test connection" for YUM proxies explains that HTTP 404 on root
+  `repodata/repomd.xml` is expected for a mirror root (requiring sub-paths in
+  client `baseurl`) and points single-repository proxies at the directory
+  containing `repodata/` (e.g. `.../os/`).
+- YUM proxy remote URLs strip an accidental trailing `/repodata` or
+  `/repodata/repomd.xml` suffix.
+
+## [0.4.2] - 2026-12-02
+
+### Fixed
+- Cargo sparse index is now served at both `/repository/<repo>/` (matching Nexus
+  and `index.crates.io` URLs) and `/repository/<repo>/index/`, and collapses
+  duplicate path slashes. Previously, clients configured without `/index/`
+  received 404 for `config.json`, which Cargo reported as
+  `no matching package named ... found`.
+- Cargo group index lookups now return HTTP 502 instead of 404 when no member
+  has the crate and a proxy member failed to reach its upstream.
+- Cargo proxy remote URLs strip an accidental `sparse+` prefix, and "Test
+  connection" flags HTTP 404 on `config.json` as an invalid sparse index URL.
+
 ## [0.4.1] - 2026-11-15
 
 ### Added
@@ -124,6 +155,8 @@ All notable changes to this project are documented here. The format follows
 - Prometheus metrics, health and readiness endpoints, JSON logging.
 - Dockerfile (amd64/arm64), docker-compose, Kustomize base and HA overlay.
 
-[Unreleased]: https://github.com/wolfmarine2/Trove/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/wolfmarine2/Trove/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/wolfmarine2/Trove/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/wolfmarine2/Trove/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/wolfmarine2/Trove/compare/v0.3.0...v0.4.1
 [0.3.0]: https://github.com/wolfmarine2/Trove/releases/tag/v0.3.0

@@ -1746,3 +1746,216 @@ async fn go_proxy_group_and_sumdb() {
         .unwrap();
     assert!(r["url"].as_str().unwrap().ends_with("/golang.org/x/text/@v/list"), "{r}");
 }
+
+#[tokio::test]
+async fn cargo_root_sparse_index_and_group_errors() {
+    let s = Server::start().await;
+    s.create_repo(json!({"name": "crates-hosted", "format": "cargo", "kind": "hosted"})).await;
+    let token = s.token().await;
+
+    let publish = |name: &str, vers: &str, payload: &[u8]| {
+        let meta = serde_json::to_vec(&json!({
+            "name": name, "vers": vers, "deps": [], "features": {}, "links": null
+        }))
+        .unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        body.extend_from_slice(&meta);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+        s.client
+            .put(s.url("/repository/crates-hosted/api/v1/crates/new"))
+            .header("authorization", &token)
+            .body(body)
+            .send()
+    };
+    assert_eq!(publish("aes", "0.8.4", b"aes-crate").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(publish("demo", "0.1.0", b"demo-crate").await.unwrap().status(), StatusCode::OK);
+
+    // Sparse index works at both `/repository/<repo>/` (Nexus layout) and `/repository/<repo>/index/`,
+    // and tolerates duplicate slashes.
+    for path in [
+        "/repository/crates-hosted/config.json",
+        "/repository/crates-hosted/index/config.json",
+        "/repository/crates-hosted/index//config.json",
+    ] {
+        let cfg: Value = s.client.get(s.url(path)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(cfg["dl"], s.url("/repository/crates-hosted/api/v1/crates"), "{path}");
+        assert_eq!(cfg["api"], s.url("/repository/crates-hosted"), "{path}");
+    }
+    for (path, expected_vers) in [
+        ("/repository/crates-hosted/3/a/aes", "0.8.4"),
+        ("/repository/crates-hosted/index/3/a/aes", "0.8.4"),
+        ("/repository/crates-hosted/index//3/a/aes", "0.8.4"),
+        ("/repository/crates-hosted/de/mo/demo", "0.1.0"),
+        ("/repository/crates-hosted/index/de/mo/demo", "0.1.0"),
+    ] {
+        let r = s.client.get(s.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        let entry: Value = serde_json::from_str(r.text().await.unwrap().trim()).unwrap();
+        assert_eq!(entry["vers"], expected_vers, "{path}");
+    }
+    // Non-index paths at the root stay 404.
+    for bad in ["/repository/crates-hosted/foo/bar", "/repository/crates-hosted/aa/bb/demo"] {
+        assert_eq!(s.client.get(s.url(bad)).send().await.unwrap().status(), StatusCode::NOT_FOUND, "{bad}");
+    }
+
+    // Group with a broken proxy member: hosted crates still resolve, missing crates report 502 instead of 404.
+    s.create_repo(json!({
+        "name": "crates-down", "format": "cargo", "kind": "proxy",
+        "config": {"proxy": {"remote_url": "http://127.0.0.1:1/"}}
+    }))
+    .await;
+    s.create_repo(json!({
+        "name": "crates-group-down", "format": "cargo", "kind": "group",
+        "config": {"group": {"members": ["crates-hosted", "crates-down"]}}
+    }))
+    .await;
+    assert_eq!(
+        s.client.get(s.url("/repository/crates-group-down/3/a/aes")).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.client.get(s.url("/repository/crates-group-down/mi/ss/missing")).send().await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
+
+    // Proxy pointing at another Cargo repo root (with optional `sparse+` stripped) proxies both index and download,
+    // and cleanly returns 404 for genuinely missing crates.
+    s.create_repo(json!({
+        "name": "crates-proxy", "format": "cargo", "kind": "proxy",
+        "config": {"proxy": {"remote_url": format!("sparse+{}", s.url("/repository/crates-hosted/"))}}
+    }))
+    .await;
+    s.create_repo(json!({
+        "name": "crates-group-ok", "format": "cargo", "kind": "group",
+        "config": {"group": {"members": ["crates-proxy"]}}
+    }))
+    .await;
+    let proxied = s.client.get(s.url("/repository/crates-group-ok/3/a/aes")).send().await.unwrap();
+    assert_eq!(proxied.status(), StatusCode::OK);
+    let dl = s.client.get(s.url("/repository/crates-group-ok/api/v1/crates/aes/0.8.4/download")).send().await.unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), b"aes-crate");
+    assert_eq!(
+        s.client.get(s.url("/repository/crates-group-ok/mi/ss/missing")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Cargo remote-test flags 404 on config.json as an invalid sparse index and accepts sparse+ URLs.
+    let bad_test: Value = s
+        .admin(reqwest::Method::POST, "/api/v1/remote-test")
+        .json(&json!({"format": "cargo", "proxy": {"remote_url": s.url("/repository/nonexistent/")}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_test["ok"], false, "{bad_test}");
+    assert_eq!(bad_test["status"], 404, "{bad_test}");
+
+    let ok_test: Value = s
+        .admin(reqwest::Method::POST, "/api/v1/remote-test")
+        .json(&json!({"format": "cargo", "proxy": {"remote_url": format!("sparse+{}", s.url("/repository/crates-hosted/"))}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_test["ok"], true, "{ok_test}");
+}
+
+#[tokio::test]
+async fn yum_mirror_root_and_remote_test() {
+    let s = Server::start().await;
+    s.create_repo(
+        json!({"name": "rocky-up", "format": "raw", "kind": "hosted", "config": {"write_policy": "allow_redeploy"}}),
+    )
+    .await;
+    let put = |path: &str, body: &str| {
+        s.admin(reqwest::Method::PUT, &format!("/repository/rocky-up/{path}")).body(body.to_string()).send()
+    };
+    put("9/BaseOS/x86_64/os/repodata/repomd.xml", "<repomd>baseos-v1</repomd>").await.unwrap();
+    put("9/BaseOS/x86_64/os/Packages/b/bash-5.1.el9.x86_64.rpm", "bash-rpm").await.unwrap();
+    put("9/AppStream/x86_64/os/repodata/repomd.xml", "<repomd>appstream-v1</repomd>").await.unwrap();
+    put("9/AppStream/x86_64/os/Packages/g/gcc-c++-11.4.el9.x86_64.rpm", "gpp-rpm").await.unwrap();
+    put("RPM-GPG-KEY-Rocky-9", "gpg-key").await.unwrap();
+
+    let mirror_root = s.url("/repository/rocky-up/");
+    s.create_repo(json!({
+        "name": "rocky", "format": "yum", "kind": "proxy",
+        "config": {"proxy": {"remote_url": mirror_root, "metadata_max_age_secs": 1}}
+    }))
+    .await;
+
+    // Mirror root itself has no repodata/repomd.xml, while sub-repositories work 1:1.
+    let root_miss = s.client.get(s.url("/repository/rocky/repodata/repomd.xml")).send().await.unwrap();
+    assert_eq!(root_miss.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        s.client
+            .get(s.url("/repository/rocky/9/BaseOS/x86_64/os/repodata/repomd.xml"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "<repomd>baseos-v1</repomd>"
+    );
+    assert_eq!(
+        s.client
+            .get(s.url("/repository/rocky/9/AppStream/x86_64/os/Packages/g/gcc-c%2B%2B-11.4.el9.x86_64.rpm"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "gpp-rpm"
+    );
+    assert_eq!(
+        s.client.get(s.url("/repository/rocky/RPM-GPG-KEY-Rocky-9")).send().await.unwrap().text().await.unwrap(),
+        "gpg-key"
+    );
+
+    // remote-test against a mirror root explains that HTTP 404 is expected when sub-paths belong in client baseurl.
+    let root_test: Value = s
+        .admin(reqwest::Method::POST, "/api/v1/remote-test")
+        .json(&json!({"format": "yum", "proxy": {"remote_url": mirror_root}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(root_test["ok"], true, "{root_test}");
+    assert_eq!(root_test["status"], 404, "{root_test}");
+    let msg = root_test["message"].as_str().unwrap();
+    assert!(msg.contains("mirror root") && msg.contains("baseurl"), "{msg}");
+
+    // Accidental /repodata/repomd.xml or /repodata/ suffix is stripped on both creation and remote-test.
+    let bad_suffix = s.url("/repository/rocky-up/9/BaseOS/x86_64/os/repodata/repomd.xml");
+    let stripped_test: Value = s
+        .admin(reqwest::Method::POST, "/api/v1/remote-test")
+        .json(&json!({"format": "yum", "proxy": {"remote_url": bad_suffix}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stripped_test["ok"], true, "{stripped_test}");
+    assert_eq!(stripped_test["status"], 200, "{stripped_test}");
+
+    s.create_repo(json!({
+        "name": "rocky-baseos", "format": "yum", "kind": "proxy",
+        "config": {"proxy": {"remote_url": s.url("/repository/rocky-up/9/BaseOS/x86_64/os/repodata/")}}
+    }))
+    .await;
+    assert_eq!(
+        s.client.get(s.url("/repository/rocky-baseos/repodata/repomd.xml")).send().await.unwrap().text().await.unwrap(),
+        "<repomd>baseos-v1</repomd>"
+    );
+}

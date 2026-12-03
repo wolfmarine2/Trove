@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
 use trove_core::model::{Asset, RepoKind, Repository, WritePolicy};
-use trove_core::util::cargo_index_path;
+use trove_core::util::{cargo_index_path, normalize_path};
 use trove_core::{Error, Result};
 
 use super::Ctx;
@@ -59,27 +59,33 @@ fn index_asset_path(name: &str) -> String {
     format!("index/{}", cargo_index_path(name))
 }
 
+fn is_sparse_index_segs(segs: &[&str]) -> bool {
+    let Some(&name) = segs.last() else { return false };
+    validate_crate_name(name).is_ok() && segs.join("/").eq_ignore_ascii_case(&cargo_index_path(name))
+}
+
+async fn serve_index(ctx: &Ctx, rest: &[&str], full_path: &str) -> Result<Response> {
+    ctx.principal.require_repo_read(&ctx.state, &ctx.repo)?;
+    let name = rest.last().copied().unwrap_or_default();
+    validate_crate_name(name)?;
+    if !rest.join("/").eq_ignore_ascii_case(&cargo_index_path(name)) {
+        return Err(Error::not_found(full_path.to_string()));
+    }
+    let lines = index_lines(&ctx.state, &ctx.repo, name, 0).await?;
+    if lines.is_empty() {
+        return Err(Error::not_found(format!("crate '{name}'")));
+    }
+    let mut body = lines.join("\n");
+    body.push('\n');
+    Ok(content::serve_bytes("text/plain", body, &ctx.method, &ctx.headers))
+}
+
 pub async fn handle(mut ctx: Ctx) -> Result<Response> {
-    let path = ctx.path.trim_end_matches('/').to_string();
-    let segs: Vec<String> = path.split('/').map(str::to_string).collect();
-    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let path = normalize_path(&ctx.path)?;
+    let segs: Vec<&str> = if path.is_empty() { vec![] } else { path.split('/').collect() };
     match (ctx.method.clone(), segs.as_slice()) {
-        (Method::GET | Method::HEAD, ["index", "config.json"]) => config_json(&ctx),
-        (Method::GET | Method::HEAD, ["index", rest @ ..]) if !rest.is_empty() => {
-            ctx.principal.require_repo_read(&ctx.state, &ctx.repo)?;
-            let name = rest.last().copied().unwrap_or_default();
-            validate_crate_name(name)?;
-            if rest.join("/") != cargo_index_path(name) {
-                return Err(Error::not_found(path.clone()));
-            }
-            let lines = index_lines(&ctx.state, &ctx.repo, name, 0).await?;
-            if lines.is_empty() {
-                return Err(Error::not_found(format!("crate '{name}'")));
-            }
-            let mut body = lines.join("\n");
-            body.push('\n');
-            Ok(content::serve_bytes("text/plain", body, &ctx.method, &ctx.headers))
-        }
+        (Method::GET | Method::HEAD, ["index", "config.json"] | ["config.json"]) => config_json(&ctx),
+        (Method::GET | Method::HEAD, ["index", rest @ ..]) if !rest.is_empty() => serve_index(&ctx, rest, &path).await,
         (Method::PUT, ["api", "v1", "crates", "new"]) => publish(&mut ctx).await,
         (Method::GET | Method::HEAD, ["api", "v1", "crates", name, version, "download"]) => {
             ctx.principal.require_repo_read(&ctx.state, &ctx.repo)?;
@@ -103,6 +109,11 @@ pub async fn handle(mut ctx: Ctx) -> Result<Response> {
         (Method::GET, ["api", "v1", "crates"]) => search(&ctx).await,
         (Method::GET, ["me"]) => {
             Ok(Json(json!({ "message": "create an API token in the Trove UI and run `cargo login`" })).into_response())
+        }
+        // Also serve the sparse index directly at the repository root
+        // (Nexus / index.crates.io layout: `sparse+https://.../repository/<repo>/`).
+        (Method::GET | Method::HEAD, rest @ ([_, _] | [_, _, _])) if is_sparse_index_segs(rest) => {
+            serve_index(&ctx, rest, &path).await
         }
         _ => Err(Error::not_found(path)),
     }
@@ -149,6 +160,7 @@ fn index_lines<'a>(
             RepoKind::Group => {
                 let mut seen = std::collections::HashSet::new();
                 let mut out = Vec::new();
+                let mut failure = None;
                 for m in content::group_members(state, repo, depth).await? {
                     match index_lines(state, &m, name, depth + 1).await {
                         Ok(lines) => {
@@ -160,8 +172,13 @@ fn index_lines<'a>(
                                 }
                             }
                         }
-                        Err(e) => tracing::warn!(member = %m.name, error = %e, "skipping group member"),
+                        Err(e) => failure = Some(content::member_failed(&m, e)),
                     }
+                }
+                if out.is_empty()
+                    && let Some(err) = failure
+                {
+                    return Err(err);
                 }
                 return Ok(out);
             }
