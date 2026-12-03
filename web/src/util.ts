@@ -49,6 +49,147 @@ export interface Snippet {
   code: string;
 }
 
+const YUM_CONCRETE_PATH =
+  /(?:^|\/)(?:os|x86_64|aarch64|noarch|s390x|ppc64le|loongarch64|riscv64|baseos|appstream|extras|crb|powertools|everything|updates?|epol|highavailability|resilientstorage|rt|nfv|sap|saphana)(?:\/|$)/i;
+
+function yumSection(id: string, name: string, baseurl: string, opts: { enabled?: 0 | 1; gpgkey?: string; extra?: string } = {}): string {
+  const lines = [
+    `[${id}]`,
+    `name=${name} (via Trove)`,
+    `baseurl=${baseurl}`,
+    `enabled=${opts.enabled ?? 1}`,
+    "gpgcheck=1",
+  ];
+  if (opts.gpgkey) lines.push(`gpgkey=${opts.gpgkey}`);
+  if (opts.extra) lines.push(opts.extra);
+  return lines.join("\n");
+}
+
+function yumSnippets(repo: Repository, url: string, readAuth: boolean): Snippet[] {
+  const auth = readAuth ? "username=your-user\npassword=<TOKEN>" : "";
+  const repoFile = `/etc/yum.repos.d/${repo.name}.repo`;
+  const remote = (repo.config.proxy?.remote_url ?? "").trim().replace(/\/+$/, "");
+
+  if (repo.kind === "proxy" && remote) {
+    const path = remote.replace(/^https?:\/\/[^/]*/, "");
+    if (!YUM_CONCRETE_PATH.test(path)) {
+      if (/rocky/i.test(remote)) {
+        const ver = path.match(/\/(8|9|10)(?:\.\d+)?$/)?.[1];
+        const prefix = ver ? "" : "$releasever/";
+        const is8 = ver === "8";
+        const gpgkey = is8
+          ? "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rockyofficial"
+          : `file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-${ver ?? "9"}`;
+        const crbId = is8 ? "powertools" : "crb";
+        const crbDir = is8 ? "PowerTools" : "CRB";
+        const header = ver ? "" : "# Rocky 8: use RPM-GPG-KEY-rockyofficial and PowerTools instead of CRB\n";
+        const code =
+          header +
+          [
+            yumSection("baseos", "Rocky Linux $releasever - BaseOS", `${url}/${prefix}BaseOS/$basearch/os/`, { gpgkey, extra: auth }),
+            yumSection("appstream", "Rocky Linux $releasever - AppStream", `${url}/${prefix}AppStream/$basearch/os/`, { gpgkey, extra: auth }),
+            yumSection("extras", "Rocky Linux $releasever - Extras", `${url}/${prefix}extras/$basearch/os/`, { gpgkey, extra: auth }),
+            yumSection(crbId, `Rocky Linux $releasever - ${crbDir}`, `${url}/${prefix}${crbDir}/$basearch/os/`, {
+              enabled: 0,
+              gpgkey,
+              extra: auth,
+            }),
+          ].join("\n\n");
+        const out: Snippet[] = [{ file: repoFile, code }];
+        if (!ver && !readAuth) {
+          out.push({
+            file: "shell",
+            code: `# Or switch Rocky's built-in repo files in place (Rocky 9; use Rocky-*.repo on Rocky 8)
+sed -e 's|^mirrorlist=|#mirrorlist=|g' \\
+    -e 's|^#baseurl=http://dl.rockylinux.org/\\$contentdir|baseurl=${url}|g' \\
+    -i.bak /etc/yum.repos.d/rocky*.repo
+dnf clean all && dnf makecache`,
+          });
+        } else {
+          out.push({ file: "shell", code: "dnf clean all && dnf makecache" });
+        }
+        return out;
+      }
+      if (/alma/i.test(remote)) {
+        const ver = path.match(/\/(8|9|10)(?:\.\d+)?$/)?.[1];
+        const prefix = ver ? "" : "$releasever/";
+        const is8 = ver === "8";
+        const gpgkey = is8
+          ? "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux"
+          : `file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-${ver ?? "9"}`;
+        const crbId = is8 ? "powertools" : "crb";
+        const crbDir = is8 ? "PowerTools" : "CRB";
+        const code = [
+          yumSection("baseos", "AlmaLinux $releasever - BaseOS", `${url}/${prefix}BaseOS/$basearch/os/`, { gpgkey, extra: auth }),
+          yumSection("appstream", "AlmaLinux $releasever - AppStream", `${url}/${prefix}AppStream/$basearch/os/`, { gpgkey, extra: auth }),
+          yumSection("extras", "AlmaLinux $releasever - Extras", `${url}/${prefix}extras/$basearch/os/`, { gpgkey, extra: auth }),
+          yumSection(crbId, `AlmaLinux $releasever - ${crbDir}`, `${url}/${prefix}${crbDir}/$basearch/os/`, {
+            enabled: 0,
+            gpgkey,
+            extra: auth,
+          }),
+        ].join("\n\n");
+        return [
+          { file: repoFile, code },
+          { file: "shell", code: "dnf clean all && dnf makecache" },
+        ];
+      }
+      if (/centos/i.test(remote)) {
+        const hasStream = /\/(?:9|10)-stream$/i.test(path);
+        const prefix = hasStream ? "" : "$releasever-stream/";
+        const gpgkey = "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial";
+        const code = [
+          yumSection("baseos", "CentOS Stream $releasever - BaseOS", `${url}/${prefix}BaseOS/$basearch/os/`, { gpgkey, extra: auth }),
+          yumSection("appstream", "CentOS Stream $releasever - AppStream", `${url}/${prefix}AppStream/$basearch/os/`, { gpgkey, extra: auth }),
+          yumSection("crb", "CentOS Stream $releasever - CRB", `${url}/${prefix}CRB/$basearch/os/`, { enabled: 0, gpgkey, extra: auth }),
+        ].join("\n\n");
+        return [
+          { file: repoFile, code },
+          { file: "shell", code: "dnf clean all && dnf makecache" },
+        ];
+      }
+      if (/epel/i.test(remote)) {
+        const ver = path.match(/\/(8|9|10)(?:\.\d+)?$/)?.[1];
+        const prefix = ver ? "" : "$releasever/";
+        const code = yumSection("epel", "EPEL $releasever - $basearch", `${url}/${prefix}Everything/$basearch/`, {
+          gpgkey: `file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-${ver ?? "$releasever"}`,
+          extra: auth,
+        });
+        return [
+          { file: repoFile, code },
+          { file: "shell", code: "dnf clean all && dnf makecache --repo epel" },
+        ];
+      }
+      if (/openeuler/i.test(remote)) {
+        const hasRelease = /\/openEuler-[^/]+$/i.test(path);
+        const prefix = hasRelease ? "" : "openEuler-24.03-LTS/";
+        const code = [
+          yumSection("openeuler-os", "openEuler OS", `${url}/${prefix}OS/$basearch/`, { extra: auth }),
+          yumSection("openeuler-update", "openEuler update", `${url}/${prefix}update/$basearch/`, { extra: auth }),
+          yumSection("openeuler-epol", "openEuler EPOL", `${url}/${prefix}EPOL/main/$basearch/`, { extra: auth }),
+        ].join("\n\n");
+        return [
+          { file: repoFile, code },
+          { file: "shell", code: "dnf clean all && dnf makecache" },
+        ];
+      }
+    }
+  }
+
+  const extras: string[] = [];
+  if (repo.kind === "group") {
+    extras.push("# merged metadata is generated by Trove and not signed upstream\nrepo_gpgcheck=0");
+  }
+  if (auth) extras.push(auth);
+  return [
+    {
+      file: repoFile,
+      code: yumSection(repo.name, repo.name, `${url}/`, { extra: extras.join("\n") }),
+    },
+    { file: "shell", code: `dnf clean all && dnf makecache --repo ${repo.name}` },
+  ];
+}
+
 /**
  * Client configuration for a repository, generated from its format and type.
  * Reads need credentials only when anonymous read is switched off; publishing
@@ -232,19 +373,7 @@ Signed-By: /usr/share/keyrings/<distribution>-archive-keyring.gpg`,
       ];
     }
     case "yum":
-      return [
-        {
-          file: `/etc/yum.repos.d/${repo.name}.repo`,
-          code: `[${repo.name}]
-name=${repo.name} (via Trove)
-baseurl=${url}/
-enabled=1
-gpgcheck=1${
-            repo.kind === "group" ? "\n# merged metadata is generated by Trove and not signed upstream\nrepo_gpgcheck=0" : ""
-          }${readAuth ? "\nusername=your-user\npassword=<TOKEN>" : ""}`,
-        },
-        { file: "shell", code: `dnf clean all && dnf makecache --repo ${repo.name}` },
-      ];
+      return yumSnippets(repo, url, readAuth);
     case "git": {
       const auth = readAuth ? url.replace("://", "://your-user:<TOKEN>@") : url;
       const remote = (repo.config.proxy?.remote_url ?? "https://github.com/").replace(/\/?$/, "/");

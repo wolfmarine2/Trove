@@ -106,6 +106,24 @@ fn yes() -> bool {
     true
 }
 
+fn normalise_remote_url(format: Format, raw: &str) -> String {
+    let mut remote = raw.trim();
+    if format == Format::Cargo
+        && let Some(stripped) = remote.strip_prefix("sparse+")
+    {
+        remote = stripped;
+    }
+    if format == Format::Yum {
+        let trimmed = remote.trim_end_matches('/');
+        if let Some(stripped) =
+            trimmed.strip_suffix("/repodata/repomd.xml").or_else(|| trimmed.strip_suffix("/repodata"))
+        {
+            return format!("{stripped}/");
+        }
+    }
+    remote.to_string()
+}
+
 fn normalise_config(format: Format, kind: RepoKind, config: &mut RepoConfig) {
     match kind {
         RepoKind::Hosted => {
@@ -118,13 +136,7 @@ fn normalise_config(format: Format, kind: RepoKind, config: &mut RepoConfig) {
                 if p.metadata_max_age_secs == 0 {
                     p.metadata_max_age_secs = DEFAULT_METADATA_MAX_AGE_SECS;
                 }
-                let mut remote = p.remote_url.trim();
-                if format == Format::Cargo
-                    && let Some(stripped) = remote.strip_prefix("sparse+")
-                {
-                    remote = stripped;
-                }
-                p.remote_url = remote.to_string();
+                p.remote_url = normalise_remote_url(format, &p.remote_url);
             }
         }
         RepoKind::Group => {
@@ -381,10 +393,7 @@ pub async fn test_remote(
         }
     }
     req.proxy.outbound.validate()?;
-    let raw_remote = req.proxy.remote_url.trim();
-    let raw_remote =
-        if req.format == Format::Cargo { raw_remote.strip_prefix("sparse+").unwrap_or(raw_remote) } else { raw_remote };
-    let remote = raw_remote.trim_end_matches('/').to_string();
+    let remote = normalise_remote_url(req.format, &req.proxy.remote_url).trim_end_matches('/').to_string();
     if !(remote.starts_with("http://") || remote.starts_with("https://")) {
         return Err(Error::bad_request("remote URL must start with http:// or https://").into());
     }
@@ -414,6 +423,10 @@ pub async fn test_remote(
                 401 => "reachable; the remote requires authentication (HTTP 401)".to_string(),
                 404 if req.format == Format::Cargo => {
                     "HTTP 404: config.json not found — remote URL is not a Cargo sparse index (e.g. https://index.crates.io/)".to_string()
+                }
+                404 if req.format == Format::Yum => {
+                    "reachable; no repodata/repomd.xml at this URL (HTTP 404) — normal for a mirror root (put sub-repo paths like $releasever/BaseOS/$basearch/os/ in client baseurl); for a single repository, point to the directory containing repodata/ (e.g. .../os/)"
+                        .to_string()
                 }
                 404 => "reachable; nothing at the repository root (HTTP 404)".to_string(),
                 403 => "the remote or the proxy denied access (HTTP 403)".to_string(),

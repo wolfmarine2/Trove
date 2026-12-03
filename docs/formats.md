@@ -271,11 +271,47 @@ deb http://trove.example.com/repository/ubuntu/ noble-updates main restricted un
 Release signatures are passed through, so keep the distribution keyring
 installed. `apt-get update` revalidates with `If-Modified-Since`.
 
-## YUM / DNF (openEuler, RHEL family, Fedora, EPEL)
+## YUM / DNF (openEuler, RHEL family, Rocky, Alma, Fedora, EPEL)
 
-One proxy per repository directory, e.g.
-`https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/` or
-`https://repo.openeuler.org/openEuler-24.03-LTS/update/x86_64/`.
+Paths are forwarded 1:1 to the remote, so you can either proxy a whole
+distribution mirror root (one repository for every release, architecture and
+sub-repository) or create one proxy per concrete repository directory:
+
+**Mirror-root proxy (e.g. Rocky Linux)** — point `rocky` at
+`https://dl.rockylinux.org/pub/rocky/` and put the sub-repository path
+containing `repodata/` in `baseurl`:
+
+```ini
+# /etc/yum.repos.d/rocky.repo
+[baseos]
+name=Rocky Linux $releasever - BaseOS (via Trove)
+baseurl=http://trove.example.com/repository/rocky/$releasever/BaseOS/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9
+
+[appstream]
+name=Rocky Linux $releasever - AppStream (via Trove)
+baseurl=http://trove.example.com/repository/rocky/$releasever/AppStream/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9
+
+[extras]
+name=Rocky Linux $releasever - Extras (via Trove)
+baseurl=http://trove.example.com/repository/rocky/$releasever/extras/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9
+```
+
+*(Rocky 8 uses `RPM-GPG-KEY-rockyofficial` and `PowerTools` instead of `CRB`.)*
+"Test connection" reports HTTP 404 for a mirror root because `repodata/repomd.xml`
+lives in each sub-repository directory rather than at the root.
+
+**Single-repository proxy** — one proxy per directory that directly contains
+`repodata/`, e.g. `https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/`
+or `https://dl.rockylinux.org/pub/rocky/9/BaseOS/x86_64/os/`:
 
 ```ini
 # /etc/yum.repos.d/openeuler-os.repo

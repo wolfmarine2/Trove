@@ -276,7 +276,7 @@ export function RepoForm({ existing, onSaved }: { existing?: Repository; onSaved
               />
             </Field>
           )}
-          {(format === "git" || format === "skills" || format === "go") && <p className="help">{t(`form.remoteHint.${format}`)}</p>}
+          {(format === "git" || format === "skills" || format === "go" || format === "yum") && <p className="help">{t(`form.remoteHint.${format}`)}</p>}
           <div className="two">
             <Field label={t("form.remoteUser")} htmlFor="ruser">
               <input id="ruser" value={remoteUser} onChange={(e) => setRemoteUser(e.target.value)} autoComplete="off" />

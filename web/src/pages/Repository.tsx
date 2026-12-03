@@ -117,6 +117,7 @@ function Setup({ repo }: { repo: Repository }) {
         </p>
       )}
       {(repo.format === "apt" || repo.format === "yum") && <p className="help">{t("repo.osNote")}</p>}
+      {repo.format === "yum" && repo.kind === "proxy" && <p className="help">{t("repo.yumNote")}</p>}
       {repo.format === "git" && <p className="help">{t("repo.gitNote")}</p>}
       {repo.format === "skills" && <p className="help">{t("repo.skillsNote")}</p>}
       {repo.format === "go" && <p className="help">{t("repo.goNote")}</p>}
